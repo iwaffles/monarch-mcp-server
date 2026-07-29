@@ -235,6 +235,8 @@ def get_transactions(
                 if txn.get("merchant")
                 else None,
                 "is_pending": txn.get("isPending", False),
+                "tags": [t.get("name") for t in (txn.get("tags") or [])],
+                "notes": txn.get("notes"),
             }
             transaction_list.append(transaction_info)
 
