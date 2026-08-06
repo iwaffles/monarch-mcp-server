@@ -141,6 +141,34 @@ Use get_budgets to show my current budget status
 Get my cashflow for the last 3 months using get_cashflow
 ```
 
+## 🧰 Companion Scripts
+
+Beyond the MCP tools, `tools/` holds two standalone scripts for questions the
+Monarch UI can't answer. They share the server's keyring session — if the MCP
+server works, they work, with no extra setup. **Both dry-run by default and
+write nothing without `--apply`.**
+
+| Script | Question it answers |
+|---|---|
+| `tag_by_cardholder.py` | Who spent this? Splits a shared card by the physical card number, which Plaid never sends to Monarch. |
+| `trip_report.py` | What did that trip really cost? Gathers spending across every card and category, including bookings paid weeks ahead. |
+
+```bash
+cd monarch-mcp-server
+
+# Split a shared Capital One card by cardholder
+./venv/bin/python tools/tag_by_cardholder.py             # dry run
+./venv/bin/python tools/tag_by_cardholder.py --apply
+
+# Total a trip and tag it
+./venv/bin/python tools/trip_report.py "Niagara Falls" \
+    --start 2026-07-31 --end 2026-08-05 --lookback 21
+./venv/bin/python tools/trip_report.py --list
+```
+
+Full documentation, including why both use tags rather than categories and the
+heuristics each one relies on, is in **[`tools/README.md`](tools/README.md)**.
+
 ## 📅 Date Formats
 
 - All dates should be in `YYYY-MM-DD` format (e.g., "2024-01-15")
@@ -173,6 +201,10 @@ monarch-mcp-server/
 ├── src/monarch_mcp_server/
 │   ├── __init__.py
 │   └── server.py          # Main server implementation
+├── tools/                 # Standalone analysis scripts — see tools/README.md
+│   ├── tag_by_cardholder.py
+│   ├── trip_report.py
+│   └── README.md
 ├── login_setup.py         # Authentication setup script
 ├── pyproject.toml         # Project configuration
 ├── requirements.txt       # Dependencies
