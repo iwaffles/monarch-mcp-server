@@ -128,3 +128,130 @@ None of this is necessary if the second cardholder has their **own account**
 rather than an authorized-user card on yours. A separate account gets its own
 Plaid connection and Monarch splits it automatically, forever, with no
 maintenance. This script is the workaround for not doing that.
+
+---
+
+## `trip_report.py`
+
+**Works out what a trip actually cost, and tags it so the number stays.**
+
+### The problem
+
+A trip's cost is scattered across every card in your wallet, files itself under
+a dozen categories, and starts before you leave. On a real five-day trip:
+
+| | |
+|---|---|
+| Actual cost | $3,190 |
+| Landed in "Travel & Vacation" | $1,172 — **37%** |
+| Cards involved | 5 |
+| Days between first and last charge | 22 |
+
+The Airbnb was booked eleven days ahead on a different card from the hotels.
+The pet sitter was paid seventeen days ahead and filed under Pets. Restaurants,
+petrol, souvenirs and tickets all land in their own categories. No statement,
+no category and no account shows the total, so the trip reliably feels cheaper
+than it was.
+
+### What it does
+
+Walks a date range, discards everything that would have been charged anyway,
+and asks about the rest. What you keep gets a `Trip: <name>` tag in Monarch and
+a markdown note on disk.
+
+Three filters do the discarding:
+
+1. **Category** — rent, loan payments, insurance, annual fees and the like are
+   never trip spending.
+2. **Recurring detection** — merchants billing on a 25–35 day cadence with a
+   coefficient of variation under 0.30. Subscriptions charge the same amount
+   every time; restaurants don't. Detected from six months of history rather
+   than hard-coded, so it fits whatever you happen to subscribe to.
+3. **The lookback filter** — inside the trip dates everything counts. Before
+   them, only advance bookings do (hotels, airlines, cruise lines, car hire).
+   Without this, a three-week lookback drags in three weeks of ordinary life —
+   the first version of this script billed a $4,288 fertility payment to a trip
+   to Niagara Falls.
+
+Anything caught by filter 3 is still offered, in a second list, because a pet
+sitter or a parking reservation is a real trip cost that no merchant pattern
+will reliably catch.
+
+### Using it
+
+```bash
+cd /path/to/monarch-mcp-server
+./venv/bin/python tools/trip_report.py "Niagara Falls" \
+    --start 2026-07-31 --end 2026-08-05 --lookback 21
+```
+
+Two lists appear. **IN** is on by default, **OUT** is off. Type numbers to flip
+either way — ranges like `4-7` work. Nothing is written without `--apply`.
+
+```bash
+# tag it
+./venv/bin/python tools/trip_report.py "Niagara Falls" \
+    --start 2026-07-31 --end 2026-08-05 --lookback 21 --apply
+
+# replay the same choices without the prompt
+./venv/bin/python tools/trip_report.py "Niagara Falls" \
+    --start 2026-07-31 --end 2026-08-05 --toggle "1 2 4 6 11-14" --apply
+
+# re-print something already tagged
+./venv/bin/python tools/trip_report.py "Niagara Falls" --report-only
+
+# every trip on file
+./venv/bin/python tools/trip_report.py --list
+```
+
+### Options
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `name` (positional) | — | Trip name; becomes the tag `Trip: <name>` |
+| `--start` | required | First day away |
+| `--end` | today | Last day |
+| `--lookback N` | `21` | Days before `--start` to scan for advance bookings |
+| `--toggle "..."` | — | Skip the prompt; replay a selection |
+| `--apply` | off | Write the tags |
+| `--report-only` | — | Rebuild from an existing tag |
+| `--list` | — | List tagged trips |
+| `--out` | `~/Documents/Trips` | Where the markdown goes |
+
+### Output
+
+A terminal report — totals, per-day, category bars, per-card split, biggest
+charges — and a markdown note with YAML frontmatter:
+
+```yaml
+---
+trip: Niagara Falls
+start: 2026-07-31
+end: 2026-08-05
+total: 3190.19
+days: 8
+per_day: 398.77
+tags: [trip]
+---
+```
+
+Point an Obsidian vault at that directory and every trip becomes a note.
+Dataview can then total the frontmatter across all of them.
+
+### Things worth knowing
+
+- **Refunds are netted, but only against a matching charge.** A cancelled tour
+  or a duplicated fare comes back as a credit days later. Counting every credit
+  in the window would let an unrelated refund deflate the trip; ignoring them
+  overstates it. A credit only counts when the same merchant has a charge of
+  the same amount in the selection, and each charge absorbs at most one.
+- **The note is named after `--start`, not the earliest charge.** Otherwise an
+  advance booking renames the file on every re-run and you accumulate
+  near-duplicate notes.
+- **`set_transaction_tags` overwrites.** Same trap as the cardholder script —
+  it takes a whole tag list, not a delta. This read-merges-writes, so cardholder
+  tags survive trip tagging and vice versa.
+- **Re-running is safe.** Already-tagged transactions are skipped.
+- **The recurring detector needs history.** It reads six months before the
+  window. On a brand-new Monarch account it will find less and you'll have more
+  to toggle off by hand.
