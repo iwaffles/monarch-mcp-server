@@ -195,6 +195,30 @@ def detect_recurring(history: list[dict[str, Any]]) -> set[str]:
     return recurring
 
 
+def home_regulars(
+    history: list[dict[str, Any]], window_start: str, window_end: str, min_visits: int = 3
+) -> set[str]:
+    """Merchants you visit routinely when you are *not* away.
+
+    Departure day is ambiguous -- you are home in the morning. A grocery run
+    on the way out of town is provisioning the house, not the trip, and the
+    giveaway is that you shop there every week regardless. Counting visits
+    outside the window separates a regular haunt from somewhere you only ever
+    went while travelling.
+
+    These are surfaced for review rather than dropped: a chain can be both a
+    local habit and a genuine trip stop.
+    """
+    counts: dict[str, int] = defaultdict(int)
+    for t in history:
+        if t["amount"] >= 0:
+            continue
+        if window_start <= t["date"] <= window_end:
+            continue
+        counts[txn_merchant(t)] += 1
+    return {m for m, n in counts.items() if n >= min_visits}
+
+
 def looks_prepaid(t: dict[str, Any]) -> bool:
     """Is this the kind of charge that gets paid weeks before departure?
 
@@ -212,24 +236,29 @@ def candidates(
     window: list[dict[str, Any]],
     recurring: set[str],
     trip_start: str,
+    regulars: set[str] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict]]:
-    """Sort the window into (default-in, lookback extras, auto-excluded).
+    """Sort the window into (default-in, needs-a-decision, auto-excluded).
 
-    Inside the trip dates everything counts. Before them, only charges that
-    look like advance bookings are included by default -- the rest are offered
-    separately, because a pet sitter or a parking reservation is a real trip
-    cost that no merchant pattern will ever reliably catch.
+    Two things land in the middle list rather than being counted outright:
+    charges from before departure that don't look like bookings, and charges
+    at merchants you frequent when you're at home. The second catches the
+    departure-day grocery run -- you're home in the morning, and stocking the
+    house is not a trip cost.
     """
+    regulars = regulars or set()
     keep, maybe, dropped = [], [], []
     for t in window:
         if t["amount"] >= 0:
             continue  # refunds are netted later, in net_refunds()
         if txn_category(t) in SKIP_CATEGORIES or txn_merchant(t) in recurring:
             dropped.append(t)
-        elif t["date"] >= trip_start or looks_prepaid(t):
-            keep.append(t)
-        else:
+        elif t["date"] < trip_start and not looks_prepaid(t):
             maybe.append(t)
+        elif txn_merchant(t) in regulars and not looks_prepaid(t):
+            maybe.append(t)
+        else:
+            keep.append(t)
     for group in (keep, maybe):
         group.sort(key=lambda t: (t["date"], -abs(t["amount"])))
     return keep, maybe, dropped
@@ -529,13 +558,15 @@ async def cmd_build(client, args) -> None:
     history = await fetch_transactions(client, history_start, end)
 
     recurring = detect_recurring(history)
-    print(f"  {len(recurring)} recurring merchants detected and excluded")
+    regulars = home_regulars(history, args.start, end)
+    print(f"  {len(recurring)} recurring merchants excluded")
+    print(f"  {len(regulars)} merchants you also visit at home -> flagged for review")
 
     window = [t for t in history if window_start <= t["date"] <= end]
     if args.lookback:
         print(f"  window {window_start} .. {end} (includes {args.lookback}d lookback)")
 
-    keep, maybe, dropped = candidates(window, recurring, args.start)
+    keep, maybe, dropped = candidates(window, recurring, args.start, regulars)
     print(
         f"  {len(window)} transactions -> {len(keep)} in, "
         f"{len(maybe)} to review, {len(dropped)} auto-excluded"

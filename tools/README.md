@@ -173,9 +173,14 @@ Three filters do the discarding:
    the first version of this script billed a $4,288 fertility payment to a trip
    to Niagara Falls.
 
-Anything caught by filter 3 is still offered, in a second list, because a pet
-sitter or a parking reservation is a real trip cost that no merchant pattern
-will reliably catch.
+4. **Home regulars** — merchants you visit three or more times outside the
+   window. Departure day is ambiguous: you're home in the morning, and the
+   grocery run on the way out of town is stocking the house, not the trip.
+   The giveaway is that you shop there every week regardless.
+
+Filters 3 and 4 don't discard — they move a charge to a second list you're
+asked about. A pet sitter is a real trip cost no merchant pattern will catch,
+and a chain can be both a local habit and a genuine stop on the road.
 
 ### Using it
 
