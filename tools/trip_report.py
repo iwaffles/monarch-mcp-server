@@ -430,11 +430,21 @@ def print_report(name: str, rows: list[dict[str, Any]]) -> None:
 
 
 def write_markdown(
-    name: str, rows: list[dict[str, Any]], directory: str, stamp: str | None = None
+    name: str,
+    rows: list[dict[str, Any]],
+    directory: str,
+    stamp: str | None = None,
+    trip_end: str | None = None,
 ) -> str:
     total, by_cat, by_acct, by_day = summarise(rows)
-    days = len({t["date"] for t in rows})
-    start, end = min(t["date"] for t in rows), max(t["date"] for t in rows)
+    first, last = min(t["date"] for t in rows), max(t["date"] for t in rows)
+
+    # `start`/`end` describe the trip, not the charges. An Airbnb booked three
+    # weeks out would otherwise report a 26-day trip and a nonsense per-day
+    # figure -- the charge range is kept separately for reference.
+    start = stamp or first
+    end = trip_end or last
+    days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
 
     # Name the file after the trip's own start date, not the earliest charge --
     # an advance booking would otherwise rename the note on every re-run and
@@ -451,6 +461,8 @@ def write_markdown(
     L.append(f"total: {total:.2f}")
     L.append(f"days: {days}")
     L.append(f"per_day: {total / days:.2f}")
+    L.append(f"first_charge: {first}")
+    L.append(f"last_charge: {last}")
     L.append("tags: [trip]")
     L.append("---")
     L.append("")
@@ -459,6 +471,9 @@ def write_markdown(
     L.append(f"**${total:,.2f}** over {days} days — ${total / days:,.2f}/day")
     L.append("")
     L.append(f"{start} to {end} · {len(rows)} charges across {len(by_acct)} cards")
+    if first != start:
+        L.append("")
+        L.append(f"*First charge {first} — bookings paid ahead of departure.*")
     L.append("")
 
     L.append("## By category")
@@ -586,7 +601,7 @@ async def cmd_build(client, args) -> None:
 
     print_report(args.name, chosen)
 
-    path = write_markdown(args.name, chosen, args.out, stamp=args.start)
+    path = write_markdown(args.name, chosen, args.out, stamp=args.start, trip_end=end)
     print(f"  Written to {path}")
 
     if not args.apply:
@@ -595,6 +610,7 @@ async def cmd_build(client, args) -> None:
 
     tag_name = TRIP_PREFIX + args.name
     tag_id = await ensure_tag(client, tag_name)
+
     tagged = skipped = 0
     for t in chosen:
         current = txn_tags(t)
@@ -606,7 +622,25 @@ async def cmd_build(client, args) -> None:
             transaction_id=t["id"], tag_ids=current + [tag_id]
         )
         tagged += 1
-    print(f"\n  Tagged {tagged}, already correct {skipped}. Tag: {tag_name!r}\n")
+
+    # Re-running with a narrower selection must take the tag *off* whatever is
+    # no longer part of the trip. Adding only would leave last run's mistakes
+    # tagged forever, and the total would never go down.
+    chosen_ids = {t["id"] for t in chosen}
+    removed = 0
+    for t in history:
+        if t["id"] in chosen_ids:
+            continue
+        current = txn_tags(t)
+        if tag_id not in current:
+            continue
+        await client.set_transaction_tags(
+            transaction_id=t["id"], tag_ids=[i for i in current if i != tag_id]
+        )
+        removed += 1
+
+    print(f"\n  Tagged {tagged}, already correct {skipped}, untagged {removed}.")
+    print(f"  Tag: {tag_name!r}\n")
 
 
 def main() -> None:
