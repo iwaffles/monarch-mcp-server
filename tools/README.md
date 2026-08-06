@@ -169,9 +169,9 @@ Three filters do the discarding:
    than hard-coded, so it fits whatever you happen to subscribe to.
 3. **The lookback filter** — inside the trip dates everything counts. Before
    them, only advance bookings do (hotels, airlines, cruise lines, car hire).
-   Without this, a three-week lookback drags in three weeks of ordinary life —
-   the first version of this script billed a $4,288 fertility payment to a trip
-   to Niagara Falls.
+   Without this, a three-week lookback drags in three weeks of ordinary life:
+   the first version billed a four-figure medical bill, a hardware store run
+   and a property tax payment to a long weekend away.
 
 4. **Home regulars** — merchants you visit three or more times outside the
    window. Departure day is ambiguous: you're home in the morning, and the
