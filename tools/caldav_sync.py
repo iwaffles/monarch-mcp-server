@@ -48,19 +48,88 @@ def load_credentials(prompt: bool = True) -> tuple[str, str, str] | None:
     return setup_credentials()
 
 
+def discover_calendars(home_url: str, user: str, pw: str) -> list[tuple[str, str]]:
+    """Return [(display name, url)] for every calendar that accepts events.
+
+    Asking someone to hand-assemble a CalDAV URL is a good way to send them
+    looking for a "publish" button, which is the wrong feature and makes the
+    calendar public. The server will happily list them instead.
+    """
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+        "<d:prop><d:displayname/><d:resourcetype/>"
+        "<c:supported-calendar-component-set/></d:prop>"
+        "</d:propfind>"
+    )
+    status, text = _request(
+        "PROPFIND", home_url, user, pw, body,
+        {"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+    )
+    if status == 401:
+        raise RuntimeError(
+            "Rejected the username or password. On Fastmail this must be an "
+            "app password with Calendars access, not your login password."
+        )
+    if status not in (207, 200):
+        raise RuntimeError(f"Could not list calendars (HTTP {status}). {text[:200]}")
+
+    origin = re.match(r"(https?://[^/]+)", home_url).group(1)
+    out = []
+    for resp in ET.fromstring(text).findall("d:response", DAV_NS):
+        rt = resp.find(".//d:resourcetype", DAV_NS)
+        if rt is None or rt.find("c:calendar", DAV_NS) is None:
+            continue  # the home collection itself, or a non-calendar
+        comps = resp.findall(".//c:comp", DAV_NS)
+        if comps and not any(c.get("name") == "VEVENT" for c in comps):
+            continue  # a tasks-only or contacts collection
+        href = resp.find("d:href", DAV_NS)
+        name = resp.find(".//d:displayname", DAV_NS)
+        if href is None or not href.text:
+            continue
+        url = href.text if href.text.startswith("http") else origin + href.text
+        out.append(((name.text if name is not None and name.text else "(unnamed)"),
+                    url.rstrip("/") + "/"))
+    return out
+
+
 def setup_credentials() -> tuple[str, str, str]:
-    print("\nCalDAV setup — stored in your system keyring, not on disk.\n")
-    print("  Fastmail: Settings → Privacy & Security → App Passwords → New")
-    print("            Give it Calendars (CalDAV) access.")
-    print("  Find the calendar URL under Settings → Calendars → the calendar")
-    print("            → Sharing/Export. It ends in a long id and a slash.\n")
-    url = input("  Calendar URL: ").strip().rstrip("/") + "/"
-    user = input("  Username (usually your email): ").strip()
+    print("\nCalDAV setup — credentials go to your system keyring, not to disk.")
+    print("You do NOT need to publish or share the calendar; CalDAV is private")
+    print("and authenticated.\n")
+    print("  Fastmail app password:")
+    print("    Settings → Privacy & Security → App Passwords → New")
+    print("    Give it Calendars (CalDAV) access.\n")
+
+    user = input("  Email address: ").strip()
     pw = getpass.getpass("  App password (hidden): ").strip()
+
+    default_home = f"https://caldav.fastmail.com/dav/calendars/user/{user}/"
+    entered = input(f"\n  CalDAV server [{default_home}]: ").strip()
+    home = (entered or default_home).rstrip("/") + "/"
+
+    print("\n  Looking up your calendars ...")
+    calendars = discover_calendars(home, user, pw)
+    if not calendars:
+        raise RuntimeError(f"No calendars found at {home}")
+
+    print()
+    for i, (name, _) in enumerate(calendars, 1):
+        print(f"    {i:2}. {name}")
+    print("\n  Pick the one to sync bills into. A calendar of its own is best —")
+    print("  then you can hide or delete the lot in one go.\n")
+
+    while True:
+        choice = input(f"  Number (1-{len(calendars)}): ").strip()
+        if choice.isdigit() and 1 <= int(choice) <= len(calendars):
+            break
+        print("  Not one of the options.")
+
+    name, url = calendars[int(choice) - 1]
     keyring.set_password(SERVICE, "url", url)
     keyring.set_password(SERVICE, "username", user)
     keyring.set_password(SERVICE, "password", pw)
-    print("  Saved.\n")
+    print(f"\n  Saved. Bills will sync into “{name}”.\n")
     return url, user, pw
 
 
