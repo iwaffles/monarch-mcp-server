@@ -364,6 +364,11 @@ def _each_event(bills, months, today):
             f"SUMMARY:{esc(title)}",
             f"DESCRIPTION:{esc(body)}",
             f"LOCATION:{esc(b['account'])}",
+            # A UID is not a reliable marker of ownership: importing an .ics by
+            # hand lets the server mint its own UIDs, orphaning the events from
+            # anything that matches on UID alone. CATEGORIES survives import, so
+            # this tool can still recognise -- and clean up -- its own work.
+            "CATEGORIES:MonarchBills",
             "TRANSP:TRANSPARENT",
             "BEGIN:VALARM",
             "TRIGGER:-P2D",
@@ -391,6 +396,9 @@ def main() -> None:
                    help="With --sync, leave events for bills that have stopped")
     p.add_argument("--setup-caldav", action="store_true", help="Re-enter CalDAV credentials")
     p.add_argument("--forget-caldav", action="store_true", help="Remove stored CalDAV credentials")
+    p.add_argument("--dedupe", action="store_true",
+                   help="Find and remove calendar events that duplicate ours but were "
+                        "renamed by the server during a manual .ics import")
     p.add_argument("--test-caldav", action="store_true",
                    help="Write and delete one test event, reporting exactly what fails")
     p.add_argument("--no-cards", action="store_true",
@@ -457,6 +465,25 @@ def main() -> None:
         print(f"  Charged to cards    ${card_total:9,.2f}/mo   <- shows up later in a card payment")
         print(f"\n  Leaving your bank   ${cash_total + pay_total:9,.2f}/mo")
         print("  (Card payments and card-charged bills overlap -- do not add all three.)")
+
+        if args.dedupe:
+            import caldav_sync
+            events = build_events(bills, args.months, today)
+            orphans = caldav_sync.find_orphans(events)
+            if not orphans:
+                print("\n  No duplicates found.\n")
+                return
+            print(f"\n  {len(orphans)} event(s) duplicate ones this tool manages:\n")
+            for _href, summary, uid in orphans:
+                print(f"    {summary[:56]:56}  uid={uid[:36]}")
+            print("\n  These carry server-assigned UIDs, so the normal sync cannot")
+            print("  see them and they will otherwise stay forever.")
+            if input("\n  Delete them? [y/N] ").strip().lower() != "y":
+                print("  Left alone.\n")
+                return
+            n = caldav_sync.delete_orphans(orphans)
+            print(f"\n  Removed {n}.\n")
+            return
 
         if args.sync or args.dry_run_sync:
             import caldav_sync

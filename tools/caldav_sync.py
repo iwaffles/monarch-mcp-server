@@ -28,6 +28,9 @@ import keyring
 
 SERVICE = "monarch-mcp-caldav"
 UID_SUFFIX = "@monarch-bill-calendar"
+# Written into every event. Unlike a UID it survives being imported by hand,
+# which is the only way this tool can recognise events a server has renamed.
+CATEGORY = "MonarchBills"
 DAV_NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav"}
 
 
@@ -194,8 +197,15 @@ def list_our_events(url: str, user: str, pw: str) -> dict[str, str]:
         if href_el is None or data_el is None or not data_el.text:
             continue
         m = re.search(r"^UID:(.+)$", data_el.text, re.MULTILINE)
-        if m and m.group(1).strip().endswith(UID_SUFFIX):
-            found[m.group(1).strip()] = href_el.text
+        if not m:
+            continue
+        uid = m.group(1).strip()
+        tagged = CATEGORY in data_el.text
+        if uid.endswith(UID_SUFFIX) or tagged:
+            # Orphans -- ours by category but carrying a server-assigned UID --
+            # are keyed by href so they are still prunable. They can never
+            # match a current event, so they are always treated as stale.
+            found[uid if uid.endswith(UID_SUFFIX) else f"orphan:{href_el.text}"] = href_el.text
     return found
 
 
@@ -303,6 +313,76 @@ def test_access(verbose: bool = True) -> bool:
     print(f"     HTTP {status}" + ("  ✓" if status in (200, 204, 404) else "  ✗"))
     print("\n  Write access confirmed. --sync will work.\n")
     return True
+
+
+def find_orphans(events: dict[str, list[str]]) -> list[tuple[str, str, str]]:
+    """Events that duplicate ours but carry neither our UID nor our category.
+
+    Importing an .ics by hand lets the server assign its own UIDs, so those
+    copies answer to nothing this tool writes -- they sit alongside the synced
+    events forever, showing the same bill twice. Newly written events carry a
+    category that survives import, but anything created before that has to be
+    matched on its title instead.
+
+    Returns [(href, summary, uid)] for confirmation. Nothing is deleted here.
+    """
+    creds = load_credentials(prompt=False)
+    if creds is None:
+        raise RuntimeError("No CalDAV credentials configured.")
+    url, user, pw = creds
+
+    wanted = set()
+    for lines in events.values():
+        for line in lines:
+            if line.startswith("SUMMARY:"):
+                wanted.add(line[len("SUMMARY:"):].strip())
+
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+        "<d:prop><c:calendar-data/></d:prop>"
+        '<c:filter><c:comp-filter name="VCALENDAR">'
+        '<c:comp-filter name="VEVENT"/></c:comp-filter></c:filter>'
+        "</c:calendar-query>"
+    )
+    status, text = _request(
+        "REPORT", url, user, pw, body,
+        {"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+    )
+    if status not in (207, 200):
+        raise RuntimeError(f"Listing failed (HTTP {status})")
+
+    out = []
+    for resp in ET.fromstring(text).findall("d:response", DAV_NS):
+        href_el = resp.find("d:href", DAV_NS)
+        data_el = resp.find(".//c:calendar-data", DAV_NS)
+        if href_el is None or data_el is None or not data_el.text:
+            continue
+        data = data_el.text
+        uid_m = re.search(r"^UID:(.+)$", data, re.MULTILINE)
+        uid = uid_m.group(1).strip() if uid_m else ""
+        if uid.endswith(UID_SUFFIX):
+            continue  # ours, handled by the normal sync
+        sum_m = re.search(r"^SUMMARY:(.+)$", data, re.MULTILINE)
+        if not sum_m:
+            continue
+        summary = sum_m.group(1).strip()
+        if summary in wanted:
+            out.append((href_el.text, summary, uid))
+    return out
+
+
+def delete_orphans(orphans: list[tuple[str, str, str]]) -> int:
+    creds = load_credentials(prompt=False)
+    if creds is None:
+        return 0
+    url, user, pw = creds
+    n = 0
+    for href, summary, _uid in orphans:
+        if delete_event(url, user, pw, href):
+            n += 1
+            print(f"    - {summary}")
+    return n
 
 
 def wrap_single(vevent_lines: list[str]) -> str:
