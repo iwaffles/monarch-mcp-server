@@ -186,6 +186,80 @@ def find_bills(
     return bills
 
 
+def find_card_payments(
+    txns: list[dict[str, Any]], cash: set[str], today: date, stale_days: int = 50
+) -> list[dict[str, Any]]:
+    """Card payments, as due-date reminders rather than fixed amounts.
+
+    These are the largest things leaving your account and the likeliest to
+    overdraw you, so leaving them off the calendar is worse than the double
+    counting that putting them on causes. But the amount swings by thousands
+    month to month, so a single figure would be a lie. Each becomes a reminder
+    carrying the observed range, with an instruction to go read the statement.
+
+    Grouped by the account paid *from*, since that is what actually runs dry.
+    """
+    # Grouped by issuer alone, NOT by funding account. Bills keep to one
+    # account; card payments get made from wherever the money happens to be
+    # that week. Keying on the pair would shatter one real obligation into
+    # three fragments, none with enough history to register -- which is how a
+    # $6,600 payment ends up missing from a calendar of $20 subscriptions.
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for t in txns:
+        if t["amount"] >= 0 or txn_cat(t) != "Credit Card Payment":
+            continue
+        if txn_account(t) not in cash:
+            continue  # the card side of the same movement
+        if -t["amount"] < 200:
+            continue  # minimums and stray fees, not the real payment
+        groups[txn_merchant(t)].append(t)
+
+    out = []
+    for merchant, ts in groups.items():
+        if len(ts) < 3:
+            continue
+        # One issuer can mean several cards -- two Capital One cards pay on the
+        # 7th and the 28th, and merged they look like a fortnightly payment
+        # that fails every monthly test. Clustering on day-of-month recovers
+        # each card's own due date.
+        by_dom: dict[int, list[dict]] = defaultdict(list)
+        for t in ts:
+            by_dom[txn_date(t).day].append(t)
+
+        clusters, cur, prev_day = [], [], None
+        for day in sorted(by_dom):
+            if prev_day is not None and day - prev_day > 7:
+                clusters.append(cur)
+                cur = []
+            cur.extend(by_dom[day])
+            prev_day = day
+        if cur:
+            clusters.append(cur)
+
+        for group in clusters:
+            if len(group) < 2:
+                continue
+            days = sorted(txn_date(t) for t in group)
+            if (today - days[-1]).days > stale_days:
+                continue
+            amounts = sorted(-t["amount"] for t in group)
+            used = sorted({txn_account(t) for t in group})
+            out.append({
+                "kind": "card",
+                "merchant": merchant,
+                "account": used[0] if len(used) == 1
+                           else f"{len(used)} accounts: " + ", ".join(a[:22] for a in used),
+                "amount": statistics.fmean(amounts),
+                "range": f"${amounts[0]:,.0f}–${amounts[-1]:,.0f}",
+                "varies": True,
+                "dom": min(int(statistics.median([d.day for d in days])), 28),
+                "last": days[-1],
+                "n": len(group),
+                "is_cash": True,
+            })
+    return out
+
+
 def esc(s: str) -> str:
     return s.replace("\\", "\\\\").replace(";", r"\;").replace(",", r"\,").replace("\n", r"\n")
 
@@ -201,7 +275,13 @@ def build_ics(bills: list[dict[str, Any]], months: int, today: date) -> str:
     ]
     stamp = today.strftime("%Y%m%dT000000Z")
 
-    for i, b in enumerate(bills):
+    # Calendar clients treat UID as identity. Re-importing the same UID with a
+    # higher SEQUENCE updates the event in place; a changed UID makes a second
+    # copy. So the UID must depend only on which bill this is -- never on its
+    # position in the list, which shifts the moment a new bill is detected.
+    seq = (today - date(2020, 1, 1)).days
+
+    for b in bills:
         # First occurrence: the next time this day-of-month comes around.
         if today.day <= b["dom"]:
             first = today.replace(day=b["dom"])
@@ -209,27 +289,38 @@ def build_ics(bills: list[dict[str, Any]], months: int, today: date) -> str:
             nxt = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
             first = nxt.replace(day=b["dom"])
 
-        tilde = "~" if b["varies"] else ""
-        title = f"{tilde}${b['amount']:,.2f} — {b['merchant']}"
-        where = b["account"]
-        body = (
-            f"{'Varies; this is the average.' if b['varies'] else 'Fixed amount.'} "
-            f"Seen {b['n']} times, last on {b['last']}. "
-            f"Paid from: {where}. "
-            f"{'⚠ Cash account — this can overdraw you.' if b['is_cash'] else 'Charged to a card.'}"
-        )
-        uid = re.sub(r"[^a-z0-9]+", "-", f"{b['merchant']}-{b['account']}".lower()).strip("-")
+        if b.get("kind") == "card":
+            title = f"💳 Pay {b['merchant']} — {b['range']}"
+            body = (
+                f"Card payment. Last {b['n']} payments ranged {b['range']}, "
+                f"averaging ${b['amount']:,.2f}. Most recent {b['last']}. "
+                f"Paid from: {b['account']}. "
+                f"⚠ Check the statement balance — this varies every month."
+            )
+        else:
+            tilde = "~" if b["varies"] else ""
+            title = f"{tilde}${b['amount']:,.2f} — {b['merchant']}"
+            body = (
+                f"{'Varies; this is the average.' if b['varies'] else 'Fixed amount.'} "
+                f"Seen {b['n']} times, last on {b['last']}. "
+                f"Paid from: {b['account']}. "
+                f"{'⚠ Cash account — this can overdraw you.' if b['is_cash'] else 'Charged to a card.'}"
+            )
+
+        slug = re.sub(r"[^a-z0-9]+", "-",
+                      f"{b.get('kind','bill')}-{b['merchant']}-{b['account']}".lower()).strip("-")
 
         lines += [
             "BEGIN:VEVENT",
-            f"UID:{uid}-{i}@monarch-bill-calendar",
+            f"UID:{slug}@monarch-bill-calendar",
+            f"SEQUENCE:{seq}",
             f"DTSTAMP:{stamp}",
             f"DTSTART;VALUE=DATE:{first.strftime('%Y%m%d')}",
             f"DTEND;VALUE=DATE:{(first + timedelta(days=1)).strftime('%Y%m%d')}",
             f"RRULE:FREQ=MONTHLY;BYMONTHDAY={b['dom']};COUNT={months}",
             f"SUMMARY:{esc(title)}",
             f"DESCRIPTION:{esc(body)}",
-            f"LOCATION:{esc(where)}",
+            f"LOCATION:{esc(b['account'])}",
             "TRANSP:TRANSPARENT",
             "BEGIN:VALARM",
             "TRIGGER:-P2D",
@@ -251,6 +342,8 @@ def main() -> None:
     p.add_argument("--out", default=OUT_DEFAULT, help=f"Where to write (default {OUT_DEFAULT})")
     p.add_argument("--months", type=int, default=12, help="How many occurrences (default 12)")
     p.add_argument("--min-amount", type=float, default=20.0, help="Ignore bills under this (default 20)")
+    p.add_argument("--no-cards", action="store_true",
+                   help="Leave out credit-card payment reminders")
     p.add_argument("--cash-only", action="store_true",
                    help="Only charges that hit a bank account -- the ones that can overdraw you")
     p.add_argument("--history", type=int, default=270, help="Days of history to read (default 270)")
@@ -274,23 +367,34 @@ def main() -> None:
         print(f"  {len(txns)} transactions, {len(cash)} cash accounts")
 
         bills = find_bills(txns, args.min_amount, args.cash_only, cash, today, args.stale_days)
+        if not args.no_cards:
+            bills += find_card_payments(txns, cash, today)
+            bills.sort(key=lambda b: (b["dom"], -b["amount"]))
         if not bills:
             print("No recurring bills detected. Try --min-amount 5.")
             return
 
-        cash_total = sum(b["amount"] for b in bills if b["is_cash"])
+        pay_total  = sum(b["amount"] for b in bills if b.get("kind") == "card")
+        cash_total = sum(b["amount"] for b in bills
+                         if b["is_cash"] and b.get("kind") != "card")
         card_total = sum(b["amount"] for b in bills if not b["is_cash"])
 
         print(f"\n{len(bills)} recurring bills:\n")
         for b in bills:
             mark = "$" if b["is_cash"] else " "
-            tilde = "~" if b["varies"] else " "
-            print(f"  {mark} day {b['dom']:2}  {tilde}${b['amount']:9,.2f}  "
-                  f"{b['merchant'][:26]:26} <- {b['account'][:28]}")
+            if b.get("kind") == "card":
+                print(f"  {mark} day {b['dom']:2}   card {b['range']:>17}  "
+                      f"{b['merchant'][:26]:26} <- {b['account'][:28]}")
+            else:
+                tilde = "~" if b["varies"] else " "
+                print(f"  {mark} day {b['dom']:2}  {tilde}${b['amount']:9,.2f}  "
+                      f"{b['merchant'][:26]:26} <- {b['account'][:28]}")
 
-        print(f"\n  From cash accounts  ${cash_total:9,.2f}/mo   <- these can overdraw you")
-        print(f"  Charged to cards    ${card_total:9,.2f}/mo")
-        print(f"  Total               ${cash_total + card_total:9,.2f}/mo")
+        print(f"\n  Bills from cash     ${cash_total:9,.2f}/mo   <- these can overdraw you")
+        print(f"  Card payments       ${pay_total:9,.2f}/mo   <- also from cash, and the biggest risk")
+        print(f"  Charged to cards    ${card_total:9,.2f}/mo   <- shows up later in a card payment")
+        print(f"\n  Leaving your bank   ${cash_total + pay_total:9,.2f}/mo")
+        print("  (Card payments and card-charged bills overlap -- do not add all three.)")
 
         with open(args.out, "w") as fh:
             fh.write(build_ics(bills, args.months, today))
