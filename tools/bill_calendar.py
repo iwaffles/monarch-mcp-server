@@ -37,6 +37,7 @@ import asyncio
 import hashlib
 import os
 import re
+import json
 import statistics
 import sys
 from collections import defaultdict
@@ -51,6 +52,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from monarch_mcp_server.secure_session import secure_session  # noqa: E402
 
 OUT_DEFAULT = os.path.expanduser("~/Documents/bills.ics")
+DUE_CONFIG = os.path.expanduser("~/.config/monarch-mcp/due_dates.json")
+
+# Days before a card's due date to raise the reminder. Card payments are
+# detected from when they were *paid*, which for a bill paid late is after the
+# date that mattered -- scheduling on that observed day would quietly teach you
+# to keep paying late.
+CARD_LEAD_DAYS = 3
 
 # Money moving between your own accounts, or onto a card, is not a bill.
 SKIP_CATEGORIES = {
@@ -71,6 +79,29 @@ SKIP_CATEGORIES = {
 
 CASH_HINTS = ("checking", "savings", "money", "default", "bills", "payments",
               "joint", "travel and vacation", "incoming")
+
+
+def load_due_dates() -> dict[str, int]:
+    """Real due dates, keyed by merchant. Statements beat inference."""
+    try:
+        with open(DUE_CONFIG) as fh:
+            return {k.lower(): int(v) for k, v in json.load(fh).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_due_date(merchant: str, day: int) -> None:
+    existing = {}
+    try:
+        with open(DUE_CONFIG) as fh:
+            existing = json.load(fh)
+    except (OSError, ValueError):
+        pass
+    existing[merchant] = day
+    os.makedirs(os.path.dirname(DUE_CONFIG), exist_ok=True)
+    with open(DUE_CONFIG, "w") as fh:
+        json.dump(existing, fh, indent=2, sort_keys=True)
+    print(f"  {merchant} due on day {day} — saved to {DUE_CONFIG}")
 
 
 def txn_date(t): return date.fromisoformat(t["date"])
@@ -189,7 +220,8 @@ def find_bills(
 
 
 def find_card_payments(
-    txns: list[dict[str, Any]], cash: set[str], today: date, stale_days: int = 50
+    txns: list[dict[str, Any]], cash: set[str], today: date, stale_days: int = 50,
+    due_dates: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Card payments, as due-date reminders rather than fixed amounts.
 
@@ -206,6 +238,7 @@ def find_card_payments(
     # that week. Keying on the pair would shatter one real obligation into
     # three fragments, none with enough history to register -- which is how a
     # $6,600 payment ends up missing from a calendar of $20 subscriptions.
+    due_dates = due_dates or {}
     groups: dict[str, list[dict]] = defaultdict(list)
     for t in txns:
         if t["amount"] >= 0 or txn_cat(t) != "Credit Card Payment":
@@ -247,8 +280,18 @@ def find_card_payments(
             amounts = sorted(-t["amount"] for t in group)
             used = sorted({txn_account(t) for t in group})
             seq = 1 + sum(1 for o in out if o["merchant"] == merchant)
+            observed = int(statistics.median([d.day for d in days]))
+            real_due = due_dates.get(merchant.lower())
+            if real_due:
+                dom, basis = real_due, "due"
+            else:
+                # Nudge earlier: the observed day is when it was paid, which for
+                # anything paid late is already past the date that mattered.
+                dom, basis = max(1, observed - CARD_LEAD_DAYS), "inferred"
             out.append({
                 "seq": seq,
+                "observed_day": observed,
+                "basis": basis,
                 "kind": "card",
                 "merchant": merchant,
                 "account": used[0] if len(used) == 1
@@ -256,7 +299,7 @@ def find_card_payments(
                 "amount": statistics.fmean(amounts),
                 "range": f"${amounts[0]:,.0f}–${amounts[-1]:,.0f}",
                 "varies": True,
-                "dom": min(int(statistics.median([d.day for d in days])), 28),
+                "dom": min(dom, 28),
                 "last": days[-1],
                 "n": len(group),
                 "is_cash": True,
@@ -336,11 +379,21 @@ def _each_event(bills, months, today):
 
         if b.get("kind") == "card":
             title = f"💳 Pay {b['merchant']} — {b['range']}"
+            if b.get("basis") == "due":
+                when = "This is the real due date, from your statement."
+            else:
+                when = (
+                    f"⚠ Date inferred from when you have paid (around the "
+                    f"{b.get('observed_day', b['dom'])}th), set {CARD_LEAD_DAYS} days "
+                    f"earlier for safety — it is NOT the statement due date. If you "
+                    f"know the real one, record it: bill_calendar.py "
+                    f"--set-due \"{b['merchant']}=<day>\""
+                )
             body = (
                 f"Card payment. Last {b['n']} payments ranged {b['range']}, "
                 f"averaging ${b['amount']:,.2f}. Most recent {b['last']}. "
                 f"Paid from: {b['account']}. "
-                f"⚠ Check the statement balance — this varies every month."
+                f"⚠ Check the statement balance — this varies every month. {when}"
             )
         else:
             tilde = "~" if b["varies"] else ""
@@ -396,6 +449,11 @@ def main() -> None:
                    help="With --sync, leave events for bills that have stopped")
     p.add_argument("--setup-caldav", action="store_true", help="Re-enter CalDAV credentials")
     p.add_argument("--forget-caldav", action="store_true", help="Remove stored CalDAV credentials")
+    p.add_argument("--set-due", metavar="MERCHANT=DAY", action="append",
+                   help='Record a card\'s real statement due date, e.g. '
+                        '--set-due "American Express=9". Without one, the date is '
+                        'guessed from when you paid, which is later than the due '
+                        'date whenever a payment was late.')
     p.add_argument("--dedupe", action="store_true",
                    help="Find and remove calendar events that duplicate ours but were "
                         "renamed by the server during a manual .ics import")
@@ -411,6 +469,18 @@ def main() -> None:
                         "cancelled subscriptions keep a perfect history right up until they stop "
                         "(default 45)")
     args = p.parse_args()
+
+    if args.set_due:
+        for pair in args.set_due:
+            if "=" not in pair:
+                print(f"  Expected MERCHANT=DAY, got {pair!r}")
+                continue
+            merchant, day = pair.rsplit("=", 1)
+            if not day.strip().isdigit() or not 1 <= int(day) <= 28:
+                print(f"  Day must be 1-28, got {day!r}")
+                continue
+            save_due_date(merchant.strip(), int(day))
+        return
 
     if args.setup_caldav or args.forget_caldav or args.test_caldav:
         import caldav_sync
@@ -438,7 +508,7 @@ def main() -> None:
 
         bills = find_bills(txns, args.min_amount, args.cash_only, cash, today, args.stale_days)
         if not args.no_cards:
-            bills += find_card_payments(txns, cash, today)
+            bills += find_card_payments(txns, cash, today, due_dates=load_due_dates())
             bills.sort(key=lambda b: (b["dom"], -b["amount"]))
         if not bills:
             print("No recurring bills detected. Try --min-amount 5.")
