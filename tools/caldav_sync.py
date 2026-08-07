@@ -199,8 +199,22 @@ def list_our_events(url: str, user: str, pw: str) -> dict[str, str]:
     return found
 
 
-def put_event(url: str, user: str, pw: str, uid: str, ics: str) -> tuple[bool, int]:
-    target = url + re.sub(r"[^A-Za-z0-9._-]", "-", uid) + ".ics"
+def put_event(
+    url: str, user: str, pw: str, uid: str, ics: str, href: str | None = None
+) -> tuple[bool, int]:
+    """Write one event, updating in place when we already know where it lives.
+
+    A UID must be unique within a collection, so writing an existing UID to a
+    *new* filename is a conflict, not an update -- the server returns 403 and
+    the event silently fails to change. Filenames also do not have to match
+    the UID: an event imported by hand keeps whatever name the server chose,
+    which will not be the one this tool would compute. So when the calendar
+    has told us the href, use it, and only fall back to a derived name for
+    events that do not exist yet.
+    """
+    target = href or (url + re.sub(r"[^A-Za-z0-9._-]", "-", uid) + ".ics")
+    if not target.startswith("http"):
+        target = re.match(r"(https?://[^/]+)", url).group(1) + target
     status, _ = _request(
         "PUT", target, user, pw, ics, {"Content-Type": "text/calendar; charset=utf-8"}
     )
@@ -217,6 +231,78 @@ def delete_event(base_url: str, user: str, pw: str, href: str) -> bool:
 # --------------------------------------------------------------------------
 # Sync
 # --------------------------------------------------------------------------
+
+
+def test_access(verbose: bool = True) -> bool:
+    """Write a throwaway event, then remove it, reporting exactly what fails.
+
+    A 403 means the credentials were accepted and the write was refused anyway,
+    so the useful question is which of the two possible refusals it is: a
+    calendar that cannot be written to, or a token that is not allowed to.
+    The server says which, in a response body that the normal path discards.
+    """
+    creds = load_credentials(prompt=False)
+    if creds is None:
+        print("No credentials stored. Run with --setup-caldav first.")
+        return False
+    url, user, pw = creds
+    print(f"  Calendar: {url}")
+    print(f"  User:     {user}\n")
+
+    print("  1. Reading the calendar ...")
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<d:propfind xmlns:d="DAV:"><d:prop>'
+        "<d:displayname/><d:current-user-privilege-set/>"
+        "</d:prop></d:propfind>"
+    )
+    status, text = _request(
+        "PROPFIND", url, user, pw, body,
+        {"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
+    )
+    print(f"     HTTP {status}" + ("  ✓" if status in (200, 207) else "  ✗"))
+    if status in (200, 207):
+        privs = re.findall(r"<[a-z]*:?privilege><[a-z]*:?([a-z-]+)/?>", text)
+        if privs:
+            uniq = sorted(set(privs))
+            print(f"     Privileges granted: {', '.join(uniq)}")
+            if not any(p in ("write", "write-content", "all", "bind") for p in uniq):
+                print("     ⚠ No write privilege here — this calendar is read-only "
+                      "for you.\n       Subscribed and shared calendars behave this "
+                      "way. Pick one you own.")
+    elif verbose:
+        print(f"     {text[:400]}")
+
+    print("\n  2. Writing a test event ...")
+    uid = f"selftest{UID_SUFFIX}"
+    ics = wrap_single([
+        "BEGIN:VEVENT", f"UID:{uid}", "DTSTAMP:20260101T000000Z",
+        "DTSTART;VALUE=DATE:20260101", "DTEND;VALUE=DATE:20260102",
+        "SUMMARY:monarch-bill-calendar access test", "END:VEVENT",
+    ])
+    target = url + "selftest-monarch-bill-calendar.ics"
+    status, text = _request(
+        "PUT", target, user, pw, ics, {"Content-Type": "text/calendar; charset=utf-8"}
+    )
+    ok = status in (200, 201, 204)
+    print(f"     HTTP {status}" + ("  ✓" if ok else "  ✗"))
+    if not ok:
+        if verbose and text.strip():
+            print(f"     {text[:400]}")
+        print("\n  Two things cause a 403 here:")
+        print("    a) The app password lacks calendar write access. On Fastmail,")
+        print("       recreate it and tick Calendars (CalDAV) — read-only tokens")
+        print("       list calendars perfectly well and then refuse every write.")
+        print("    b) The calendar is read-only: a subscription (anything synced")
+        print("       in by another app), or one shared with you by someone else.")
+        print("       Make a fresh calendar you own and run --setup-caldav again.")
+        return False
+
+    print("\n  3. Cleaning up ...")
+    status, _ = _request("DELETE", target, user, pw)
+    print(f"     HTTP {status}" + ("  ✓" if status in (200, 204, 404) else "  ✗"))
+    print("\n  Write access confirmed. --sync will work.\n")
+    return True
 
 
 def wrap_single(vevent_lines: list[str]) -> str:
@@ -251,7 +337,8 @@ def sync(events: dict[str, list[str]], prune: bool = True, dry_run: bool = False
         return stats
 
     for uid, lines in events.items():
-        ok, status = put_event(url, user, pw, uid, wrap_single(lines))
+        ok, status = put_event(url, user, pw, uid, wrap_single(lines),
+                               href=existing.get(uid))
         if ok:
             stats["written"] += 1
         else:

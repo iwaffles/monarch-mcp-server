@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import os
 import re
 import statistics
@@ -245,7 +246,9 @@ def find_card_payments(
                 continue
             amounts = sorted(-t["amount"] for t in group)
             used = sorted({txn_account(t) for t in group})
+            seq = 1 + sum(1 for o in out if o["merchant"] == merchant)
             out.append({
+                "seq": seq,
                 "kind": "card",
                 "merchant": merchant,
                 "account": used[0] if len(used) == 1
@@ -259,6 +262,31 @@ def find_card_payments(
                 "is_cash": True,
             })
     return out
+
+
+def stable_uid(b: dict[str, Any]) -> str:
+    """A UID that survives re-runs and fits in a filename.
+
+    Two constraints. It must depend only on what identifies the bill, never on
+    anything that drifts -- card payments get made from whichever account has
+    money, so folding the account list in would mint a fresh UID every month
+    and duplicate the event instead of updating it. And it must stay short:
+    the account list produced 100-character UIDs, whose filenames the server
+    refused outright, which is why exactly the card payments failed to sync.
+
+    Bills key on merchant + account, since a bill keeps to one account and the
+    same biller can legitimately be paid from two. Card payments key on issuer
+    + which of that issuer's cards it is, because the account is the part that
+    moves around.
+    """
+    if b.get("kind") == "card":
+        ident = f"card-{b['merchant']}-{b.get('seq', 1)}"
+    else:
+        ident = f"bill-{b['merchant']}-{b['account']}"
+    slug = re.sub(r"[^a-z0-9]+", "-", ident.lower()).strip("-")
+    if len(slug) > 48:
+        slug = slug[:48].rstrip("-") + "-" + hashlib.sha1(ident.encode()).hexdigest()[:8]
+    return slug + "@monarch-bill-calendar"
 
 
 def esc(s: str) -> str:
@@ -324,10 +352,7 @@ def _each_event(bills, months, today):
                 f"{'⚠ Cash account — this can overdraw you.' if b['is_cash'] else 'Charged to a card.'}"
             )
 
-        slug = re.sub(r"[^a-z0-9]+", "-",
-                      f"{b.get('kind','bill')}-{b['merchant']}-{b['account']}".lower()).strip("-")
-
-        uid = f"{slug}@monarch-bill-calendar"
+        uid = stable_uid(b)
         yield uid, [
             "BEGIN:VEVENT",
             f"UID:{uid}",
@@ -366,6 +391,8 @@ def main() -> None:
                    help="With --sync, leave events for bills that have stopped")
     p.add_argument("--setup-caldav", action="store_true", help="Re-enter CalDAV credentials")
     p.add_argument("--forget-caldav", action="store_true", help="Remove stored CalDAV credentials")
+    p.add_argument("--test-caldav", action="store_true",
+                   help="Write and delete one test event, reporting exactly what fails")
     p.add_argument("--no-cards", action="store_true",
                    help="Leave out credit-card payment reminders")
     p.add_argument("--cash-only", action="store_true",
@@ -377,9 +404,15 @@ def main() -> None:
                         "(default 45)")
     args = p.parse_args()
 
-    if args.setup_caldav or args.forget_caldav:
+    if args.setup_caldav or args.forget_caldav or args.test_caldav:
         import caldav_sync
-        caldav_sync.forget_credentials() if args.forget_caldav else caldav_sync.setup_credentials()
+        if args.forget_caldav:
+            caldav_sync.forget_credentials()
+        elif args.test_caldav:
+            print("\nTesting CalDAV access\n")
+            caldav_sync.test_access()
+        else:
+            caldav_sync.setup_credentials()
         return
 
     async def run() -> None:
