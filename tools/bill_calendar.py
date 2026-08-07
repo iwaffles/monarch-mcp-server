@@ -124,6 +124,64 @@ async def fetch(client, start: str, end: str) -> list[dict[str, Any]]:
     return out
 
 
+async def fetch_projections(client) -> dict[tuple[str, str], dict[str, Any]]:
+    """Monarch's own forecast of what is due, keyed by (merchant, account).
+
+    Monarch projects an exact amount and date for each upcoming charge, which
+    beats an average of past ones. It only reaches the end of the current
+    month and omits card payments entirely, so it corrects the recurring rules
+    built here rather than replacing them.
+    """
+    try:
+        resp = await client.get_recurring_transactions()
+    except Exception:
+        return {}
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in resp.get("recurringTransactionItems", []):
+        if item.get("isPast") or (item.get("amount") or 0) >= 0:
+            continue
+        stream = item.get("stream") or {}
+        merchant = ((stream.get("merchant") or {}).get("name") or "").strip()
+        account = ((item.get("account") or {}).get("displayName") or "").strip()
+        if not merchant:
+            continue
+        key = (merchant.lower(), account.lower())
+        # Keep the soonest occurrence if a stream appears more than once.
+        if key not in out or item["date"] < out[key]["date"]:
+            out[key] = {
+                "amount": abs(item["amount"]),
+                "date": item["date"],
+                "approximate": bool(stream.get("isApproximate")),
+            }
+    return out
+
+
+async def card_balances(client) -> dict[str, list[tuple[str, float]]]:
+    """Credit balances grouped by issuer: {institution: [(card, balance)]}.
+
+    Keyed on the institution rather than the account name, because a payment
+    reads as "Capital One" while the card it pays reads as "Savor" -- the two
+    strings never match, so grouping by display name finds nothing.
+    """
+    accounts = (await client.get_accounts()).get("accounts", [])
+    out: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    for a in accounts:
+        if (a.get("type") or {}).get("name") != "credit":
+            continue
+        if a.get("deactivatedAt") or a.get("isHidden"):
+            continue
+        # A connection that needs relinking reports a balance frozen at
+        # whenever it broke. Duplicate accounts left behind by a re-link sit
+        # in exactly this state, and counting them inflates what you owe.
+        if ((a.get("credential") or {}).get("updateRequired")):
+            continue
+        inst = (((a.get("credential") or {}).get("institution") or {}).get("name") or "").strip()
+        bal = abs(a.get("currentBalance") or 0)
+        if inst and bal > 0:
+            out[inst.lower()].append((a["displayName"], bal))
+    return dict(out)
+
+
 async def cash_accounts(client) -> set[str]:
     accounts = (await client.get_accounts()).get("accounts", [])
     return {
@@ -378,7 +436,14 @@ def _each_event(bills, months, today):
             first = nxt.replace(day=b["dom"])
 
         if b.get("kind") == "card":
-            title = f"💳 Pay {b['merchant']} — {b['range']}"
+            held = b.get("cards_held") or []
+            if len(held) == 1:
+                title = f"💳 Pay {b['merchant']} — ${held[0][1]:,.2f} on the card"
+            elif len(held) > 1:
+                title = (f"💳 Pay {b['merchant']} — ${b['balance_now']:,.2f} "
+                         f"across {len(held)} cards")
+            else:
+                title = f"💳 Pay {b['merchant']} — {b['range']}"
             if b.get("basis") == "due":
                 when = "This is the real due date, from your statement."
             else:
@@ -394,6 +459,12 @@ def _each_event(bills, months, today):
                 f"averaging ${b['amount']:,.2f}. Most recent {b['last']}. "
                 f"Paid from: {b['account']}. "
                 f"⚠ Check the statement balance — this varies every month. {when}"
+                + (" Balances when last synced: "
+                   + "; ".join(f"{n} ${v:,.2f}" for n, v in (b.get("cards_held") or []))
+                   + ". These are CURRENT balances — the statement balance you owe is "
+                     "usually lower, since it excludes anything charged after the "
+                     "statement closed."
+                   if b.get("cards_held") else "")
             )
         else:
             tilde = "~" if b["varies"] else ""
@@ -507,8 +578,36 @@ def main() -> None:
         print(f"  {len(txns)} transactions, {len(cash)} cash accounts")
 
         bills = find_bills(txns, args.min_amount, args.cash_only, cash, today, args.stale_days)
+
+        # Monarch forecasts this month's charges exactly; prefer that over an
+        # average of past ones wherever the two describe the same bill.
+        projections = await fetch_projections(client)
+        corrected = 0
+        for b in bills:
+            p = projections.get((b["merchant"].lower(), b["account"].lower()))
+            if not p:
+                continue
+            if abs(p["amount"] - b["amount"]) > 0.01:
+                corrected += 1
+            b["amount"] = p["amount"]
+            b["varies"] = p["approximate"]
+            b["exact"] = not p["approximate"]
+            b["dom"] = min(int(p["date"][-2:]), 28)
+        if projections:
+            print(f"  {len(projections)} forecast by Monarch"
+                  + (f"; {corrected} amount(s) corrected" if corrected else ""))
         if not args.no_cards:
-            bills += find_card_payments(txns, cash, today, due_dates=load_due_dates())
+            balances = await card_balances(client)
+            cards = find_card_payments(txns, cash, today, due_dates=load_due_dates())
+            for cp in cards:
+                # No forecast exists for card payments, so carry the live
+                # balances instead -- real figures that move with reality,
+                # unlike an average of wildly different past payments.
+                held = balances.get(cp["merchant"].lower())
+                if held:
+                    cp["cards_held"] = held
+                    cp["balance_now"] = sum(b for _, b in held)
+            bills += cards
             bills.sort(key=lambda b: (b["dom"], -b["amount"]))
         if not bills:
             print("No recurring bills detected. Try --min-amount 5.")
