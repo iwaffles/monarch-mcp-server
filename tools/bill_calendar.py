@@ -45,6 +45,7 @@ from typing import Any
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from monarch_mcp_server.secure_session import secure_session  # noqa: E402
 
@@ -264,6 +265,14 @@ def esc(s: str) -> str:
     return s.replace("\\", "\\\\").replace(";", r"\;").replace(",", r"\,").replace("\n", r"\n")
 
 
+def build_events(bills: list[dict[str, Any]], months: int, today: date) -> dict[str, list[str]]:
+    """Return {uid: VEVENT lines}, so the same events can go to a file or a server."""
+    out: dict[str, list[str]] = {}
+    for uid, lines in _each_event(bills, months, today):
+        out[uid] = lines
+    return out
+
+
 def build_ics(bills: list[dict[str, Any]], months: int, today: date) -> str:
     lines = [
         "BEGIN:VCALENDAR",
@@ -273,6 +282,14 @@ def build_ics(bills: list[dict[str, Any]], months: int, today: date) -> str:
         "METHOD:PUBLISH",
         "X-WR-CALNAME:Bills",
     ]
+    for _uid, ev in _each_event(bills, months, today):
+        lines += ev
+    lines.append("END:VCALENDAR")
+    # RFC 5545 wants CRLF
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _each_event(bills, months, today):
     stamp = today.strftime("%Y%m%dT000000Z")
 
     # Calendar clients treat UID as identity. Re-importing the same UID with a
@@ -310,9 +327,10 @@ def build_ics(bills: list[dict[str, Any]], months: int, today: date) -> str:
         slug = re.sub(r"[^a-z0-9]+", "-",
                       f"{b.get('kind','bill')}-{b['merchant']}-{b['account']}".lower()).strip("-")
 
-        lines += [
+        uid = f"{slug}@monarch-bill-calendar"
+        yield uid, [
             "BEGIN:VEVENT",
-            f"UID:{slug}@monarch-bill-calendar",
+            f"UID:{uid}",
             f"SEQUENCE:{seq}",
             f"DTSTAMP:{stamp}",
             f"DTSTART;VALUE=DATE:{first.strftime('%Y%m%d')}",
@@ -330,10 +348,6 @@ def build_ics(bills: list[dict[str, Any]], months: int, today: date) -> str:
             "END:VEVENT",
         ]
 
-    lines.append("END:VCALENDAR")
-    # RFC 5545 wants CRLF
-    return "\r\n".join(lines) + "\r\n"
-
 
 def main() -> None:
     p = argparse.ArgumentParser(
@@ -342,6 +356,16 @@ def main() -> None:
     p.add_argument("--out", default=OUT_DEFAULT, help=f"Where to write (default {OUT_DEFAULT})")
     p.add_argument("--months", type=int, default=12, help="How many occurrences (default 12)")
     p.add_argument("--min-amount", type=float, default=20.0, help="Ignore bills under this (default 20)")
+    p.add_argument("--sync", action="store_true",
+                   help="Write straight into your calendar over CalDAV instead of a file. "
+                        "Creates what is new, updates what changed, removes what stopped. "
+                        "Asks for credentials once and keeps them in the system keyring.")
+    p.add_argument("--dry-run-sync", action="store_true",
+                   help="Show what --sync would change, without touching anything")
+    p.add_argument("--no-prune", action="store_true",
+                   help="With --sync, leave events for bills that have stopped")
+    p.add_argument("--setup-caldav", action="store_true", help="Re-enter CalDAV credentials")
+    p.add_argument("--forget-caldav", action="store_true", help="Remove stored CalDAV credentials")
     p.add_argument("--no-cards", action="store_true",
                    help="Leave out credit-card payment reminders")
     p.add_argument("--cash-only", action="store_true",
@@ -352,6 +376,11 @@ def main() -> None:
                         "cancelled subscriptions keep a perfect history right up until they stop "
                         "(default 45)")
     args = p.parse_args()
+
+    if args.setup_caldav or args.forget_caldav:
+        import caldav_sync
+        caldav_sync.forget_credentials() if args.forget_caldav else caldav_sync.setup_credentials()
+        return
 
     async def run() -> None:
         client = secure_session.get_authenticated_client()
@@ -396,10 +425,21 @@ def main() -> None:
         print(f"\n  Leaving your bank   ${cash_total + pay_total:9,.2f}/mo")
         print("  (Card payments and card-charged bills overlap -- do not add all three.)")
 
-        with open(args.out, "w") as fh:
-            fh.write(build_ics(bills, args.months, today))
-        print(f"\n  Written to {args.out}")
-        print("  Import it into a calendar of its own, so re-running can replace it cleanly.\n")
+        if args.sync or args.dry_run_sync:
+            import caldav_sync
+            events = build_events(bills, args.months, today)
+            print(f"\n  Syncing {len(events)} events to your calendar ...")
+            stats = caldav_sync.sync(events, prune=not args.no_prune,
+                                     dry_run=args.dry_run_sync)
+            if not args.dry_run_sync:
+                print(f"\n  Written {stats['written']}, removed {stats['deleted']}"
+                      + (f", failed {stats['failed']}" if stats["failed"] else ""))
+                print("  Your calendar is now in step with your accounts.\n")
+        else:
+            with open(args.out, "w") as fh:
+                fh.write(build_ics(bills, args.months, today))
+            print(f"\n  Written to {args.out}")
+            print("  Import into a calendar of its own -- or use --sync to write directly.\n")
 
     asyncio.run(run())
 
