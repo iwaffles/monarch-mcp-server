@@ -213,7 +213,8 @@ def get_transactions(
             if end_date:
                 filters["end_date"] = end_date
             if account_id:
-                filters["account_id"] = account_id
+                # The library expects a list of ids, not a single id.
+                filters["account_ids"] = [account_id]
 
             return await client.get_transactions(limit=limit, offset=offset, **filters)
 
@@ -429,7 +430,10 @@ def refresh_accounts() -> str:
 
         async def _refresh_accounts():
             client = await get_monarch_client()
-            return await client.request_accounts_refresh()
+            # request_accounts_refresh requires an explicit id list; refresh all.
+            accounts = (await client.get_accounts()).get("accounts", [])
+            ids = [a["id"] for a in accounts]
+            return await client.request_accounts_refresh(ids)
 
         result = run_async(_refresh_accounts())
 
