@@ -53,7 +53,10 @@ See `tools/README.md` for detail. All of them read; none move money.
 | `trip_report.py` | Totals what a trip cost, and tags it in Monarch |
 
 Config that is deliberately **not** in git: `~/.config/monarch-mcp/` holds
-`cardholders.json` (card last-four → person) and `due_dates.json`. Auth is a
+`cardholders.json` (card last-four → person), `due_dates.json` (real due dates,
+which beat the inferred ones for bills *and* cards), and `declared.json` (bills
+and paydays that inference cannot reach at all — anything never charged to these
+accounts, and any cadence that is not monthly). Auth is a
 token in the system keyring — see `src/monarch_mcp_server/secure_session.py`.
 Nothing credential-shaped belongs in this repo; `*.json` and `.env*` are
 gitignored for that reason.

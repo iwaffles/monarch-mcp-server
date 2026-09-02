@@ -25,6 +25,20 @@ does not.
     # wider or narrower net
     python tools/bill_calendar.py --min-amount 50 --months 9
 
+Two things it cannot infer, and does not try to:
+
+A real due date. What is visible is the day the money moved, which for anything
+paid late is after the day that mattered -- scheduling on it teaches you to keep
+paying late. Record the real one and it wins:
+
+    python tools/bill_calendar.py --set-due "First Residential=1"
+
+And anything that has never been charged to these accounts. A first car payment,
+a property-tax bill the county sends by post, the wages that cover both -- no
+amount of history contains them, because they are not in it. Declare those in
+~/.config/monarch-mcp/declared.json (see `load_declared`), which also carries the
+cadences inference cannot produce: annual, weekly, fortnightly.
+
 Import the .ics into Fastmail, Apple Calendar, or Google Calendar. Re-running
 regenerates it; import into a dedicated calendar so a re-import can replace the
 lot without touching anything else.
@@ -53,6 +67,7 @@ from monarch_mcp_server.secure_session import secure_session  # noqa: E402
 
 OUT_DEFAULT = os.path.expanduser("~/Documents/bills.ics")
 DUE_CONFIG = os.path.expanduser("~/.config/monarch-mcp/due_dates.json")
+DECLARED_CONFIG = os.path.expanduser("~/.config/monarch-mcp/declared.json")
 
 # Days before a card's due date to raise the reminder. Card payments are
 # detected from when they were *paid*, which for a bill paid late is after the
@@ -102,6 +117,67 @@ def save_due_date(merchant: str, day: int) -> None:
     with open(DUE_CONFIG, "w") as fh:
         json.dump(existing, fh, indent=2, sort_keys=True)
     print(f"  {merchant} due on day {day} — saved to {DUE_CONFIG}")
+
+
+def load_declared() -> list[dict[str, Any]]:
+    """Bills and paydays you have told this tool about, rather than it guessing.
+
+    Inference needs history: three charges, a steady gap, a steady amount. That
+    is the right default, and it is useless for exactly the things that hurt
+    most -- a first car payment that has never posted, a tax bill the county
+    sends by post, and the wages that have to cover both. None of those can be
+    found in past charges on these accounts, because they are not there.
+
+    Lives at ~/.config/monarch-mcp/declared.json, beside due_dates.json and
+    equally outside git:
+
+        {"bills": [{"label": "Volvo", "amount": 1287.55, "cadence": "monthly",
+                    "day": 24, "start": "2026-09-24",
+                    "account": "Bills and Payments (...9038)"}],
+         "income": [{"label": "Carissa paid", "cadence": "biweekly",
+                     "weekday": "MO", "anchor": "2026-08-31"}]}
+
+    Cadence is one of monthly (day), annual (month + day), weekly or biweekly
+    (weekday + anchor). `start` holds an event back until a first payment is
+    actually due.
+    """
+    try:
+        with open(DECLARED_CONFIG) as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for section, kind in (("bills", "declared"), ("income", "income")):
+        for item in raw.get(section, []):
+            cadence = item.get("cadence", "monthly")
+            entry: dict[str, Any] = {
+                "kind": kind,
+                "cadence": cadence,
+                "merchant": item["label"],
+                "account": item.get("account", "—"),
+                "amount": float(item.get("amount", 0.0)),
+                "varies": False,
+                "basis": "declared",
+                "is_cash": bool(item.get("cash", True)),
+                "note": item.get("note", ""),
+                "n": 0,
+                "last": None,
+            }
+            if cadence == "annual":
+                entry["month"] = int(item["month"])
+                entry["day"] = int(item["day"])
+                entry["dom"] = int(item["day"])
+            elif cadence in ("weekly", "biweekly"):
+                entry["weekday"] = str(item["weekday"]).upper()[:2]
+                entry["anchor"] = date.fromisoformat(item["anchor"])
+                entry["dom"] = 0
+            else:
+                entry["dom"] = min(int(item["day"]), 28)
+            if item.get("start"):
+                entry["start"] = date.fromisoformat(item["start"])
+            out.append(entry)
+    return out
 
 
 def txn_date(t): return date.fromisoformat(t["date"])
@@ -221,6 +297,7 @@ def find_bills(
     cash: set[str],
     today: date,
     stale_days: int = 45,
+    due_dates: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Group by (merchant, account) and keep the monthly, stable, still-live ones.
 
@@ -263,12 +340,22 @@ def find_bills(
             # Day-of-month drifts (weekends, month lengths). The median is
             # steadier than the last occurrence, which may itself have moved.
             dom = int(statistics.median([d.day for d in days]))
+
+            # A due date read off a statement beats one inferred from when the
+            # payment happened to clear. Card payments have always worked this
+            # way; bills did not, so --set-due was collected, saved, and then
+            # read by nothing on this path -- the mortgage sat on the day it
+            # cleared while due_dates.json said otherwise.
+            real_due = (due_dates or {}).get(merchant.lower())
+            dom, basis = (real_due, "due") if real_due else (min(dom, 28), "inferred")
+
             bills.append({
                 "merchant": merchant,
                 "account": acct,
                 "amount": mean,
                 "varies": cv > 0.10,
-                "dom": min(dom, 28),  # 28 so it exists in February
+                "basis": basis,
+                "dom": dom,  # capped at 28 when inferred, so it exists in February
                 "last": days[-1],
                 "n": len(ts),
                 "is_cash": acct in cash,
@@ -382,6 +469,11 @@ def stable_uid(b: dict[str, Any]) -> str:
     """
     if b.get("kind") == "card":
         ident = f"card-{b['merchant']}-{b.get('seq', 1)}"
+    elif b.get("kind") in ("declared", "income"):
+        # Declared entries are identified by their label alone. The account is
+        # deliberately left out: retarget a bill at a different account and it
+        # should move, not appear twice.
+        ident = f"{b['kind']}-{b['merchant']}"
     else:
         ident = f"bill-{b['merchant']}-{b['account']}"
     slug = re.sub(r"[^a-z0-9]+", "-", ident.lower()).strip("-")
@@ -418,6 +510,56 @@ def build_ics(bills: list[dict[str, Any]], months: int, today: date) -> str:
     return "\r\n".join(lines) + "\r\n"
 
 
+def _schedule(b, months, today):
+    """(first occurrence, RRULE) for one entry, whatever its cadence.
+
+    Inference can only ever produce a monthly bill -- the detector requires a
+    25-35 day gap, so nothing else survives it. Declared entries bring the
+    cadences a statement or a payroll calendar knows about: twice a year for
+    property tax, every second Monday for a wage.
+    """
+    cadence = b.get("cadence", "monthly")
+    start = b.get("start")
+    # `start` holds an event back until the first payment is genuinely due, so
+    # a loan signed in August does not appear to have been owed since January.
+    floor = max(today, start) if start else today
+
+    if cadence == "annual":
+        month, day = b["month"], b["day"]
+        first = date(floor.year, month, day)
+        if first < floor:
+            first = date(floor.year + 1, month, day)
+        # `months` is a monthly horizon; dividing it down gives an annual bill
+        # a COUNT of 1, so the calendar would show a single tax instalment and
+        # nothing beyond it. Five years ahead costs nothing and means a bill
+        # this size is never a surprise.
+        return first, f"FREQ=YEARLY;BYMONTH={month};BYMONTHDAY={day};COUNT={max(5, months // 12)}"
+
+    if cadence in ("weekly", "biweekly"):
+        code = b["weekday"]
+        idx = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"].index(code)
+        step = 14 if cadence == "biweekly" else 7
+        # Step forward from the anchor in whole cycles, so a fortnightly wage
+        # stays on the right Monday of the pair rather than the next one.
+        first = b["anchor"]
+        if first.weekday() != idx:
+            first += timedelta(days=(idx - first.weekday()) % 7)
+        while first < floor:
+            first += timedelta(days=step)
+        every = "FREQ=WEEKLY;INTERVAL=2" if cadence == "biweekly" else "FREQ=WEEKLY"
+        # COUNT is in occurrences, but `months` is in months -- convert, or a
+        # weekly event stops after 12 weeks instead of 12 months.
+        return first, f"{every};BYDAY={code};COUNT={max(1, round(months * 30.44 / step))}"
+
+    dom = b["dom"]
+    if floor.day <= dom:
+        first = floor.replace(day=dom)
+    else:
+        nxt = (floor.replace(day=1) + timedelta(days=32)).replace(day=1)
+        first = nxt.replace(day=dom)
+    return first, f"FREQ=MONTHLY;BYMONTHDAY={dom};COUNT={months}"
+
+
 def _each_event(bills, months, today):
     stamp = today.strftime("%Y%m%dT000000Z")
 
@@ -428,14 +570,21 @@ def _each_event(bills, months, today):
     seq = (today - date(2020, 1, 1)).days
 
     for b in bills:
-        # First occurrence: the next time this day-of-month comes around.
-        if today.day <= b["dom"]:
-            first = today.replace(day=b["dom"])
-        else:
-            nxt = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
-            first = nxt.replace(day=b["dom"])
+        first, rrule = _schedule(b, months, today)
 
-        if b.get("kind") == "card":
+        if b.get("kind") == "income":
+            title = f"💰 {b['merchant']}"
+            body = b.get("note") or "Payday."
+        elif b.get("kind") == "declared":
+            title = f"${b['amount']:,.2f} — {b['merchant']}"
+            body = (
+                "Declared, not inferred — the amount and the date come from you, "
+                "not from past charges, so this appears even before the first one "
+                f"posts. Paid from: {b['account']}. "
+                + (f"{b['note']} " if b.get("note") else "")
+                + ("⚠ Cash account — this can overdraw you." if b["is_cash"] else "")
+            )
+        elif b.get("kind") == "card":
             held = b.get("cards_held") or []
             if len(held) == 1:
                 title = f"💳 Pay {b['merchant']} — ${held[0][1]:,.2f} on the card"
@@ -484,7 +633,7 @@ def _each_event(bills, months, today):
             f"DTSTAMP:{stamp}",
             f"DTSTART;VALUE=DATE:{first.strftime('%Y%m%d')}",
             f"DTEND;VALUE=DATE:{(first + timedelta(days=1)).strftime('%Y%m%d')}",
-            f"RRULE:FREQ=MONTHLY;BYMONTHDAY={b['dom']};COUNT={months}",
+            f"RRULE:{rrule}",
             f"SUMMARY:{esc(title)}",
             f"DESCRIPTION:{esc(body)}",
             f"LOCATION:{esc(b['account'])}",
@@ -494,11 +643,16 @@ def _each_event(bills, months, today):
             # this tool can still recognise -- and clean up -- its own work.
             "CATEGORIES:MonarchBills",
             "TRANSP:TRANSPARENT",
+        ] + ([] if b.get("kind") == "income" else [
+            # No alarm on a payday. It is the one entry here that asks nothing
+            # of you, and a standing weekly reminder teaches you to dismiss the
+            # ones that do.
             "BEGIN:VALARM",
             "TRIGGER:-P2D",
             "ACTION:DISPLAY",
             f"DESCRIPTION:{esc(title)} in 2 days",
             "END:VALARM",
+        ]) + [
             "END:VEVENT",
         ]
 
@@ -521,10 +675,10 @@ def main() -> None:
     p.add_argument("--setup-caldav", action="store_true", help="Re-enter CalDAV credentials")
     p.add_argument("--forget-caldav", action="store_true", help="Remove stored CalDAV credentials")
     p.add_argument("--set-due", metavar="MERCHANT=DAY", action="append",
-                   help='Record a card\'s real statement due date, e.g. '
+                   help='Record a real due date for a card or a bill, e.g. '
                         '--set-due "American Express=9". Without one, the date is '
-                        'guessed from when you paid, which is later than the due '
-                        'date whenever a payment was late.')
+                        'guessed from when the money moved, which is later than the '
+                        'due date whenever a payment was late.')
     p.add_argument("--dedupe", action="store_true",
                    help="Find and remove calendar events that duplicate ours but were "
                         "renamed by the server during a manual .ics import")
@@ -577,7 +731,9 @@ def main() -> None:
         cash = await cash_accounts(client)
         print(f"  {len(txns)} transactions, {len(cash)} cash accounts")
 
-        bills = find_bills(txns, args.min_amount, args.cash_only, cash, today, args.stale_days)
+        due_dates = load_due_dates()
+        bills = find_bills(txns, args.min_amount, args.cash_only, cash, today,
+                           args.stale_days, due_dates=due_dates)
 
         # Monarch forecasts this month's charges exactly; prefer that over an
         # average of past ones wherever the two describe the same bill.
@@ -592,13 +748,18 @@ def main() -> None:
             b["amount"] = p["amount"]
             b["varies"] = p["approximate"]
             b["exact"] = not p["approximate"]
-            b["dom"] = min(int(p["date"][-2:]), 28)
+            # Monarch forecasts the amount well; its date is just another
+            # inference from past charges. A due date you have recorded
+            # outranks it -- otherwise --set-due is honoured above and then
+            # silently undone here, three lines later.
+            if b.get("basis") != "due":
+                b["dom"] = min(int(p["date"][-2:]), 28)
         if projections:
             print(f"  {len(projections)} forecast by Monarch"
                   + (f"; {corrected} amount(s) corrected" if corrected else ""))
         if not args.no_cards:
             balances = await card_balances(client)
-            cards = find_card_payments(txns, cash, today, due_dates=load_due_dates())
+            cards = find_card_payments(txns, cash, today, due_dates=due_dates)
             for cp in cards:
                 # No forecast exists for card payments, so carry the live
                 # balances instead -- real figures that move with reality,
@@ -608,20 +769,46 @@ def main() -> None:
                     cp["cards_held"] = held
                     cp["balance_now"] = sum(b for _, b in held)
             bills += cards
-            bills.sort(key=lambda b: (b["dom"], -b["amount"]))
+
+        declared = load_declared()
+        if declared:
+            # Declared wins. If both exist for the same merchant and account,
+            # the inferred one is a weaker description of the same obligation
+            # -- and two events for one bill is worse than either alone.
+            keys = {(d["merchant"].lower(), d["account"].lower()) for d in declared}
+            bills = [b for b in bills
+                     if (b["merchant"].lower(), b["account"].lower()) not in keys]
+            bills += declared
+            print(f"  {len(declared)} declared in {DECLARED_CONFIG}")
+
+        bills.sort(key=lambda b: (b["dom"], -b["amount"]))
         if not bills:
             print("No recurring bills detected. Try --min-amount 5.")
             return
 
+        # Only monthly obligations belong in a monthly total. A tax bill due
+        # twice a year and a wage arriving every second Monday would each
+        # inflate it by their full amount.
+        def _monthly(b):
+            return b.get("cadence", "monthly") == "monthly" and b.get("kind") != "income"
+
         pay_total  = sum(b["amount"] for b in bills if b.get("kind") == "card")
         cash_total = sum(b["amount"] for b in bills
-                         if b["is_cash"] and b.get("kind") != "card")
-        card_total = sum(b["amount"] for b in bills if not b["is_cash"])
+                         if _monthly(b) and b["is_cash"] and b.get("kind") != "card")
+        card_total = sum(b["amount"] for b in bills if _monthly(b) and not b["is_cash"])
 
         print(f"\n{len(bills)} recurring bills:\n")
         for b in bills:
             mark = "$" if b["is_cash"] else " "
-            if b.get("kind") == "card":
+            if b.get("kind") == "income":
+                print(f"    {b['cadence']:>9}      income     "
+                      f"{b['merchant'][:26]:26} <- {b['account'][:28]}")
+            elif b.get("kind") == "declared":
+                when = (f"day {b['dom']:2}" if b["cadence"] == "monthly"
+                        else f"{b['cadence']:>6}")
+                print(f"  {mark} {when:>9}  ${b['amount']:9,.2f}  "
+                      f"{b['merchant'][:26]:26} <- {b['account'][:28]}")
+            elif b.get("kind") == "card":
                 print(f"  {mark} day {b['dom']:2}   card {b['range']:>17}  "
                       f"{b['merchant'][:26]:26} <- {b['account'][:28]}")
             else:
