@@ -37,18 +37,63 @@ fi
     echo "  $(date '+%Y-%m-%d %H:%M:%S %Z')"
     echo "=================================================================="
 
-    "$REPO/venv/bin/python" "$REPO/tools/bill_calendar.py" --sync
-    status=$?
+    # On a laptop, launchd fires a missed 9:15 run the instant the lid opens --
+    # a few seconds before Wi-Fi has reassociated. Every failure in the log so
+    # far was that: a DNS timeout in _resolve_host on a run that started late,
+    # never an expired session. So wait for the network before blaming Monarch.
+    api_host="api.monarch.com"
+    net_ok=0
+    for _ in $(seq 1 12); do
+        if curl -sS --max-time 5 -o /dev/null "https://$api_host/" 2>/dev/null; then
+            net_ok=1; break
+        fi
+        sleep 5
+    done
+    if [[ $net_ok -ne 1 ]]; then
+        echo ""
+        echo "  SKIPPED: could not reach $api_host after 60s."
+        echo "  The machine probably just woke up and has no network yet."
+        echo "  Nothing was synced; the next scheduled run will catch up."
+        exit 75   # EX_TEMPFAIL: transient, not a config problem
+    fi
+
+    # One retry, for the case where DNS came up but the first request still
+    # raced the connection. Capture output so the failure can be classified.
+    attempt_log="$(mktemp -t bill-calendar)"
+    status=1
+    for attempt in 1 2; do
+        "$REPO/venv/bin/python" "$REPO/tools/bill_calendar.py" --sync 2>&1 | tee "$attempt_log"
+        status=${PIPESTATUS[0]}
+        [[ $status -eq 0 ]] && break
+        if [[ $attempt -eq 1 ]]; then
+            echo ""
+            echo "  attempt 1 failed (exit $status); retrying in 30s"
+            sleep 30
+        fi
+    done
 
     if [[ $status -ne 0 ]]; then
         echo ""
         echo "  FAILED (exit $status)"
-        echo "  Most likely the Monarch session expired. Re-authenticate with:"
-        echo "      cd $REPO && ./venv/bin/python login_setup.py"
+        # Say what actually went wrong. The old message blamed the session for
+        # everything, which sent Matt to re-login after plain network timeouts.
+        if grep -qE "_resolve_host|TimeoutError|ClientConnectorError|Cannot connect to host" "$attempt_log"; then
+            echo "  Cause: network -- the request to Monarch timed out or could not connect."
+            echo "  This is transient. Nothing to re-authenticate; check again after the next run."
+            reason="network timeout"
+        elif grep -qiE "401|403|unauthori[sz]ed|login|session|token" "$attempt_log"; then
+            echo "  Cause: the Monarch session looks expired. Re-authenticate with:"
+            echo "      cd $REPO && ./venv/bin/python login_setup.py"
+            reason="session expired"
+        else
+            echo "  Cause: unknown -- read the traceback above."
+            reason="unknown error"
+        fi
         # A visible nudge -- a silent failure here means the calendar quietly
         # stops matching reality, which is worse than no calendar at all.
-        /usr/bin/osascript -e 'display notification "Bill calendar sync failed — see ~/Library/Logs/bill-calendar.log" with title "Monarch"' 2>/dev/null || true
+        /usr/bin/osascript -e "display notification \"Bill calendar sync failed ($reason) — see ~/Library/Logs/bill-calendar.log\" with title \"Monarch\"" 2>/dev/null || true
     fi
+    rm -f "$attempt_log"
 
     exit $status
 } >>"$LOG" 2>&1
